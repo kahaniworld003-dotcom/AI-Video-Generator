@@ -19,9 +19,11 @@ import android.widget.VideoView;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -66,7 +68,7 @@ public class MainActivity extends Activity {
         layout.addView(spacer1);
 
         promptInput = new EditText(this);
-        promptInput.setHint("Video ka prompt likhein (e.g. A puppy running in a park)");
+        promptInput.setHint("Video ka prompt likhein");
         promptInput.setHintTextColor(Color.GRAY);
         promptInput.setTextColor(Color.WHITE);
         promptInput.setBackgroundColor(Color.parseColor("#161B22"));
@@ -89,7 +91,7 @@ public class MainActivity extends Activity {
         layout.addView(progressBar);
 
         statusText = new TextView(this);
-        statusText.setText("Ready. Colab URL aur Prompt dalein.");
+        statusText.setText("Ready. Naya Colab URL aur Prompt dalein.");
         statusText.setTextColor(Color.LTGRAY);
         statusText.setPadding(0, 30, 0, 30);
         layout.addView(statusText);
@@ -109,64 +111,101 @@ public class MainActivity extends Activity {
         generateBtn.setOnClickListener(v -> startGeneration());
     }
 
+    private void updateStatus(String msg) {
+        new Handler(Looper.getMainLooper()).post(() -> statusText.setText(msg));
+    }
+
+    private String readStream(InputStream is) throws Exception {
+        BufferedReader br = new BufferedReader(new InputStreamReader(is));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = br.readLine()) != null) sb.append(line);
+        return sb.toString();
+    }
+
     private void startGeneration() {
-        String baseUrl = urlInput.getText().toString().trim();
+        String rawUrl = urlInput.getText().toString().trim();
         String prompt = promptInput.getText().toString().trim();
 
-        if (baseUrl.isEmpty() || prompt.isEmpty()) {
+        if (rawUrl.isEmpty() || prompt.isEmpty()) {
             statusText.setText("Kripya Colab URL aur Prompt dono dalein!");
             return;
         }
-        if (baseUrl.endsWith("/")) {
-            baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
-        }
+        if (rawUrl.endsWith("/")) rawUrl = rawUrl.substring(0, rawUrl.length() - 1);
+        final String baseUrl = rawUrl;
 
-        final String endpoint = baseUrl + "/generate";
         generateBtn.setEnabled(false);
         progressBar.setVisibility(View.VISIBLE);
-        statusText.setText("Video ban raha hai... (2-4 minute wait karein)");
+        statusText.setText("Job start ho raha hai...");
 
         new Thread(() -> {
             try {
-                URL url = new URL(endpoint);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + "/generate").openConnection();
                 conn.setRequestMethod("POST");
                 conn.setRequestProperty("Content-Type", "application/json");
                 conn.setConnectTimeout(30000);
-                conn.setReadTimeout(360000); // 6 minute timeout
+                conn.setReadTimeout(30000);
                 conn.setDoOutput(true);
 
-                JSONObject json = new JSONObject();
-                json.put("prompt", prompt);
-                json.put("num_frames", 17);
-                json.put("num_inference_steps", 15);
+                JSONObject reqJson = new JSONObject();
+                reqJson.put("prompt", prompt);
+                reqJson.put("num_frames", 17);
+                reqJson.put("num_inference_steps", 15);
 
                 try (OutputStream os = conn.getOutputStream()) {
-                    os.write(json.toString().getBytes("UTF-8"));
+                    os.write(reqJson.toString().getBytes("UTF-8"));
                 }
 
-                int code = conn.getResponseCode();
-                if (code == 200) {
-                    File outFile = new File(getCacheDir(), "ai_video_" + System.currentTimeMillis() + ".mp4");
-                    try (InputStream is = conn.getInputStream();
-                         FileOutputStream fos = new FileOutputStream(outFile)) {
-                        byte[] buf = new byte[8192];
-                        int len;
-                        while ((len = is.read(buf)) != -1) {
-                            fos.write(buf, 0, len);
+                if (conn.getResponseCode() != 200) {
+                    throw new Exception("Start Error Code: " + conn.getResponseCode());
+                }
+
+                String jobId = new JSONObject(readStream(conn.getInputStream())).getString("job_id");
+                int seconds = 0;
+
+                while (true) {
+                    Thread.sleep(5000);
+                    seconds += 5;
+                    updateStatus("Video ban raha hai... (" + seconds + "s)");
+
+                    HttpURLConnection statusConn = (HttpURLConnection) new URL(baseUrl + "/status/" + jobId).openConnection();
+                    statusConn.setRequestMethod("GET");
+                    statusConn.setConnectTimeout(15000);
+                    statusConn.setReadTimeout(15000);
+
+                    if (statusConn.getResponseCode() == 200) {
+                        JSONObject stJson = new JSONObject(readStream(statusConn.getInputStream()));
+                        String st = stJson.getString("status");
+                        if ("done".equals(st)) {
+                            break;
+                        } else if ("error".equals(st)) {
+                            throw new Exception("Colab Error: " + stJson.optString("detail"));
                         }
                     }
-
-                    new Handler(Looper.getMainLooper()).post(() -> {
-                        progressBar.setVisibility(View.GONE);
-                        generateBtn.setEnabled(true);
-                        statusText.setText("Video ban gaya! Play ho raha hai...");
-                        videoView.setVideoURI(Uri.fromFile(outFile));
-                        videoView.start();
-                    });
-                } else {
-                    throw new Exception("Server Error Code: " + code);
                 }
+
+                updateStatus("Video download ho raha hai...");
+                HttpURLConnection dlConn = (HttpURLConnection) new URL(baseUrl + "/download/" + jobId).openConnection();
+                dlConn.setRequestMethod("GET");
+                dlConn.setConnectTimeout(30000);
+                dlConn.setReadTimeout(60000);
+
+                File outFile = new File(getCacheDir(), "ai_video_" + System.currentTimeMillis() + ".mp4");
+                try (InputStream is = dlConn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(outFile)) {
+                    byte[] buf = new byte[8192];
+                    int len;
+                    while ((len = is.read(buf)) != -1) fos.write(buf, 0, len);
+                }
+
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    progressBar.setVisibility(View.GONE);
+                    generateBtn.setEnabled(true);
+                    statusText.setText("🎉 Video ban gaya! Play ho raha hai...");
+                    videoView.setVideoURI(Uri.fromFile(outFile));
+                    videoView.start();
+                });
+
             } catch (Exception e) {
                 new Handler(Looper.getMainLooper()).post(() -> {
                     progressBar.setVisibility(View.GONE);
